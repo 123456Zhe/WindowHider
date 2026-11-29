@@ -465,6 +465,11 @@ namespace WindowHider
         readonly HashSet<string> autoExes = new HashSet<string>();
         // 已隐身的窗口句柄
         readonly HashSet<IntPtr> hiddenHwnds = new HashSet<IntPtr>();
+        // 最近一次还原失败的窗口：句柄仍留在 hiddenHwnds 里（继续跟踪、可重试），
+        // 这里单独标记以便列表显示“还原失败”，并让自动名单不被误删
+        readonly HashSet<IntPtr> unprotectFailed = new HashSet<IntPtr>();
+        // 最近一次“全部还原”的失败原因（来自 Injector.LastError），用于状态栏/退出提示
+        string unprotectLastError = "";
 
         // ---- 注入改异步后新增的状态（UI 线程与后台线程共享） ----
         // 保护下面四个集合的锁
@@ -605,7 +610,15 @@ namespace WindowHider
                 // 否则它可能在还原之后又把窗口重新隐身，进程一退就再也还原不了
                 autoTimer.Stop();
                 lock (stateLock) { closing = true; }
-                UnprotectAll();
+                int failed = UnprotectAll();
+                // 退出时仍有还原失败的窗口：明确提示一次，不要静默退出
+                if (failed > 0)
+                {
+                    MessageBox.Show(this,
+                        string.Format("有 {0} 个窗口还原失败，它们仍保持隐身状态。\r\n原因：{1}\r\n\r\n本工具退出后无法再通过这些窗口还原，建议重试（必要时以管理员身份运行本工具）。",
+                                      failed, unprotectLastError),
+                        "还原失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
                 tray.Visible = false; tray.Dispose();
             };
         }
@@ -702,7 +715,17 @@ namespace WindowHider
                 foreach (var w in TopWindowsOf(pid, selfHandle))
                 {
                     lock (stateLock) { if (closing) return; }
-                    lock (stateLock) { if (hiddenHwnds.Contains(w)) { ok++; continue; } }
+                    lock (stateLock)
+                    {
+                        if (hiddenHwnds.Contains(w))
+                        {
+                            // 已隐身（包括之前还原失败的窗口）：用户重新拖准星即视为仍要隐身，
+                            // 清掉“还原失败”标记
+                            unprotectFailed.Remove(w);
+                            ok++;
+                            continue;
+                        }
+                    }
                     bool done;
                     lock (injectLock)
                     {
@@ -748,7 +771,12 @@ namespace WindowHider
                     {
                         foreach (var h in hiddenHwnds)
                             if (!Native.IsWindow(h)) dead.Add(h);
-                        foreach (var h in dead) { hiddenHwnds.Remove(h); changed = true; }
+                        foreach (var h in dead)
+                        {
+                            hiddenHwnds.Remove(h);
+                            unprotectFailed.Remove(h);
+                            changed = true;
+                        }
                     }
 
                     int selfPid;
@@ -881,24 +909,54 @@ namespace WindowHider
             // 还原注入同样放后台线程，避免 UI 卡顿（见 ProtectWindowPick）
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                foreach (var w in TopWindowsOf(pid, selfHandle))
-                {
-                    lock (injectLock) { Injector.SetAffinity(w, Native.WDA_NONE); }
-                    lock (stateLock) { hiddenHwnds.Remove(w); }
-                }
-                bool stillProtected;
+                int failed = 0;
+                string err = "";
+                // 待还原窗口 = 当前枚举到的该 PID 顶层窗口 + 之前跟踪中但枚举不到的窗口
+                // （比如上次还原失败后变成不可见的），后者也要能重试
+                var targets = new HashSet<IntPtr>();
+                foreach (var w in TopWindowsOf(pid, selfHandle)) targets.Add(w);
                 lock (stateLock)
                 {
-                    // 只删所选 PID 的保护：同名其他进程还有隐身窗口时，
-                    // 保留该 exe 的自动保护，否则它们的窗口残留隐身且新窗口不再自动补
+                    foreach (var h in hiddenHwnds)
+                    {
+                        uint wpid; Native.GetWindowThreadProcessId(h, out wpid);
+                        if (wpid == pid) targets.Add(h);
+                    }
+                }
+                foreach (var w in targets)
+                {
+                    bool done;
+                    // 与后台隐身任务共用 injectLock，避免 LastError 被并发覆盖
+                    lock (injectLock)
+                    {
+                        done = Injector.SetAffinity(w, Native.WDA_NONE);
+                        if (!done) err = Injector.LastError;
+                    }
+                    lock (stateLock)
+                    {
+                        // 只有真正还原成功才从跟踪集合里删；失败则保留，
+                        // 否则窗口会继续隐身却从列表消失，用户再也找不到它
+                        if (done) { hiddenHwnds.Remove(w); unprotectFailed.Remove(w); }
+                        else { unprotectFailed.Add(w); failed++; }
+                    }
+                }
+                bool stillTracked, stillProtected;
+                lock (stateLock)
+                {
+                    // 只删所选 PID 的保护：该 exe 还有隐身窗口（包括还原失败、
+                    // 不可见而未进入 TopWindowsOf 的窗口）时，保留自动保护，
+                    // 否则它们的窗口残留隐身且新窗口不再自动补
+                    stillTracked = false;
                     stillProtected = false;
                     foreach (var h in hiddenHwnds)
                     {
                         uint wpid; Native.GetWindowThreadProcessId(h, out wpid);
-                        if (wpid != pid && string.Equals(ExeNameOf(wpid), exe, StringComparison.OrdinalIgnoreCase))
-                        { stillProtected = true; break; }
+                        if (!string.Equals(ExeNameOf(wpid), exe, StringComparison.OrdinalIgnoreCase)) continue;
+                        stillTracked = true;
+                        if (wpid != pid) { stillProtected = true; break; }
                     }
-                    if (!stillProtected)
+                    // 还原失败时同样不能删：否则下次连自动补隐身/还原入口都没了
+                    if (!stillTracked && failed == 0)
                     {
                         autoExes.Remove(exe);
                         failCount.Remove(exe);
@@ -908,41 +966,97 @@ namespace WindowHider
                 SafeBeginInvoke(() =>
                 {
                     RefreshList();
-                    SetStatus(stillProtected
-                        ? exe + "（PID " + pid + "）已还原，同名其他进程继续自动保护"
-                        : exe + " 已还原");
+                    if (failed > 0)
+                        SetStatus(string.Format("{0}（PID {1}）还原失败：{2}（已保留在列表中，可重试）",
+                                                exe, pid, err));
+                    else if (stillProtected)
+                        SetStatus(exe + "（PID " + pid + "）已还原，同名其他进程继续自动保护");
+                    else if (stillTracked)
+                        SetStatus(exe + "（PID " + pid + "）已还原，仍有窗口在列表中");
+                    else
+                        SetStatus(exe + " 已还原");
                 });
             });
         }
 
-        void UnprotectAll()
+        // 返回还原失败的窗口数（关闭时用于决定是否弹提示）
+        int UnprotectAll()
         {
             // 关闭窗口时调用，保持同步（后台还原可能赶不上进程退出），
             // 关闭时短暂卡顿可接受
             List<IntPtr> snapshot;
-            lock (stateLock)
-            {
-                snapshot = new List<IntPtr>(hiddenHwnds);
-                hiddenHwnds.Clear();
-                autoExes.Clear();
-                failCount.Clear();
-                retryAfter.Clear();
-            }
+            lock (stateLock) { snapshot = new List<IntPtr>(hiddenHwnds); }
+            int failed = 0;
+            string lastErr = "";
             foreach (var h in snapshot)
             {
-                if (!Native.IsWindow(h)) continue;
+                lock (stateLock)
+                {
+                    // 窗口已不存在：没什么可还原的，直接从跟踪集合里清掉
+                    if (!Native.IsWindow(h))
+                    {
+                        hiddenHwnds.Remove(h);
+                        unprotectFailed.Remove(h);
+                        continue;
+                    }
+                }
+                bool done;
                 // 与后台隐身任务共用 injectLock：在途的隐身调用先完成、再被还原，
                 // 不会在还原之后又冒出来（配合 closing 标志，后续隐身调用已全部停手）
-                lock (injectLock) { Injector.SetAffinity(h, Native.WDA_NONE); }
+                lock (injectLock)
+                {
+                    done = Injector.SetAffinity(h, Native.WDA_NONE);
+                    if (!done) lastErr = Injector.LastError;
+                }
+                lock (stateLock)
+                {
+                    // 不再先 Clear 再还原：失败项必须留在 hiddenHwnds 里，
+                    // 否则它继续隐身却从列表消失，用户无法再次还原
+                    if (done) { hiddenHwnds.Remove(h); unprotectFailed.Remove(h); }
+                    else { unprotectFailed.Add(h); failed++; }
+                }
+            }
+
+            lock (stateLock)
+            {
+                unprotectLastError = failed > 0 ? lastErr : "";
+                // 只清理已经没有任何隐藏窗口（含还原失败窗口）的 exe；
+                // 还原失败的 exe 保留在自动名单里，便于后续重试/兜底
+                var keep = new HashSet<string>();
+                foreach (var h in hiddenHwnds)
+                {
+                    uint wpid; Native.GetWindowThreadProcessId(h, out wpid);
+                    string exe = ExeNameOf(wpid);
+                    if (!string.IsNullOrEmpty(exe)) keep.Add(exe.ToLower());
+                }
+                var drop = new List<string>();
+                foreach (var exe in autoExes)
+                    if (!keep.Contains(exe)) drop.Add(exe);
+                foreach (var exe in drop)
+                {
+                    autoExes.Remove(exe);
+                    failCount.Remove(exe);
+                    retryAfter.Remove(exe);
+                }
             }
             RefreshList();
+            if (failed > 0)
+                SetStatus(string.Format("{0} 个窗口还原失败：{1}（已保留在列表中，可重试）", failed, lastErr));
+            else
+                SetStatus("已全部还原");
+            return failed;
         }
 
         void RefreshList()
         {
             // 后台线程也会改 hiddenHwnds，先快照再枚举，避免"集合已修改"异常
             List<IntPtr> snapshot;
-            lock (stateLock) { snapshot = new List<IntPtr>(hiddenHwnds); }
+            HashSet<IntPtr> failedSet;
+            lock (stateLock)
+            {
+                snapshot = new List<IntPtr>(hiddenHwnds);
+                failedSet = new HashSet<IntPtr>(unprotectFailed);
+            }
             lv.Items.Clear();
             foreach (var h in snapshot)
             {
@@ -952,10 +1066,12 @@ namespace WindowHider
                 Native.GetWindowText(h, sb, sb.Capacity);
                 string title = sb.ToString();
                 if (title == "") title = "(无标题)";
+                bool failed = failedSet.Contains(h);
                 var item = new ListViewItem(new string[]
                 {
-                    ExeNameOf(pid), pid.ToString(), title, "隐身中"
+                    ExeNameOf(pid), pid.ToString(), title, failed ? "还原失败" : "隐身中"
                 });
+                if (failed) item.ForeColor = Color.Red;
                 lv.Items.Add(item);
             }
         }
