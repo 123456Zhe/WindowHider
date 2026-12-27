@@ -735,6 +735,18 @@ namespace WindowHider
                     bool done;
                     WinId id;
                     if (!CurrentWinId(w, out id)) { continue; } // 窗口已消失
+                    // issue #7：注入前先登记进 hiddenHwnds（与代际校验同一把锁）。
+                    // 注入最长数秒，若注入后才登记，期间用户点还原/关窗口时还原
+                    // 快照看不到这个在途窗口，注入完成又因代际已变被丢弃，窗口
+                    // 实际已隐身却不在集合里，成为无人能还原的孤儿。先登记则
+                    // 还原快照必然包含它，且还原注入与隐身注入同走 injectLock
+                    // 串行化，顺序恒为先隐身、后还原；之后才想登记的会被代际
+                    // 校验挡下，根本不会注入。
+                    lock (stateLock)
+                    {
+                        if (closing || restoreGeneration != myGen) return;
+                        hiddenHwnds[w] = id;
+                    }
                     lock (injectLock)
                     {
                         done = Injector.SetAffinity(w, Native.WDA_EXCLUDEFROMCAPTURE);
@@ -744,14 +756,42 @@ namespace WindowHider
                     {
                         lock (stateLock)
                         {
-                            // 注入期间用户可能已手动还原：代际变了就别再加回集合
-                            if (closing || restoreGeneration != myGen) return;
-                            hiddenHwnds[w] = id;
+                            // 注入期间用户已手动还原/关闭：窗口已预登记，交给
+                            // 还原路径处理（或留在集合里可见可还原），只停手。
+                            // 并发另一路注入失败可能已撤销预登记，缺失则补登记
+                            // 并标还原失败，保证已隐身的窗口永远可见可还原。
+                            if (closing || restoreGeneration != myGen)
+                            {
+                                if (!hiddenHwnds.ContainsKey(w))
+                                {
+                                    hiddenHwnds[w] = id;
+                                    restoreFailed[w] = "还原期间完成隐身，请再点一次还原";
+                                }
+                                return;
+                            }
+                            hiddenHwnds[w] = id; // 重申登记，防并发失败路径误删预登记
                             restoreFailed.Remove(w); // 重新隐身成功，清掉旧的「还原失败」标记
                         }
                         ok++;
                     }
-                    else fail++;
+                    else
+                    {
+                        // 注入失败且窗口实际未隐身 → 撤销预登记；实际已隐身
+                        // （并发的另一路注入成功）则保留登记，防孤儿。
+                        uint actual;
+                        if (Native.GetWindowDisplayAffinity(w, out actual)
+                            && actual == Native.WDA_NONE)
+                        {
+                            lock (stateLock)
+                            {
+                                WinId cur;
+                                if (hiddenHwnds.TryGetValue(w, out cur)
+                                    && cur.Pid == id.Pid && cur.StartTicks == id.StartTicks)
+                                    hiddenHwnds.Remove(w);
+                            }
+                        }
+                        fail++;
+                    }
                 }
                 SafeBeginInvoke(() =>
                 {
@@ -837,6 +877,15 @@ namespace WindowHider
                                     if (AlreadyHidden(w)) continue;
                                     WinId wid;
                                     if (!CurrentWinId(w, out wid)) continue; // 窗口已消失
+                                    // issue #7：同 ProtectWindowPick，注入前先登记
+                                    // （与代际校验同一把锁），防在途注入被还原
+                                    // 快照漏掉后成孤儿。
+                                    lock (stateLock)
+                                    {
+                                        if (closing || restoreGeneration != myGen) { abort = true; break; }
+                                        hiddenHwnds[w] = wid;
+                                    }
+                                    changed = true;
                                     attempted++;
                                     bool done;
                                     lock (injectLock)
@@ -847,11 +896,38 @@ namespace WindowHider
                                     {
                                         lock (stateLock)
                                         {
-                                            if (closing || restoreGeneration != myGen) { abort = true; break; }
-                                            hiddenHwnds[w] = wid;
+                                            // 代际已变：已预登记，交还原路径处理，只停手；
+                                            // 登记被并发失败路径误删则补登记标失败，防孤儿
+                                            if (closing || restoreGeneration != myGen)
+                                            {
+                                                if (!hiddenHwnds.ContainsKey(w))
+                                                {
+                                                    hiddenHwnds[w] = wid;
+                                                    restoreFailed[w] = "还原期间完成隐身，请再点一次还原";
+                                                }
+                                                abort = true; break;
+                                            }
+                                            hiddenHwnds[w] = wid; // 重申登记
                                             restoreFailed.Remove(w);
                                         }
-                                        ok++; changed = true;
+                                        ok++;
+                                    }
+                                    else
+                                    {
+                                        // 注入失败且实际未隐身 → 撤销预登记；
+                                        // 实际已隐身（并发注入成功）保留登记防孤儿。
+                                        uint actual;
+                                        if (Native.GetWindowDisplayAffinity(w, out actual)
+                                            && actual == Native.WDA_NONE)
+                                        {
+                                            lock (stateLock)
+                                            {
+                                                WinId cur;
+                                                if (hiddenHwnds.TryGetValue(w, out cur)
+                                                    && cur.Pid == wid.Pid && cur.StartTicks == wid.StartTicks)
+                                                    hiddenHwnds.Remove(w);
+                                            }
+                                        }
                                     }
                                 }
                                 if (abort) break;
@@ -862,7 +938,7 @@ namespace WindowHider
                             // 提前 return 也要释放所有进程句柄（Dispose 可重复调用）
                             foreach (var p in ps) { try { p.Dispose(); } catch { } }
                         }
-                        if (abort) return;
+                        if (abort) break; // 跳出去刷新列表（预登记窗口要可见）；finally 仍清 autoBusy
                         // 失败退避与重试上限：指数退避 10s/20s/40s/80s（上限 5 分钟），
                         // 连续 5 次失败后停止自动重试（用户重新拖准星可再试）
                         lock (stateLock)
@@ -1017,16 +1093,24 @@ namespace WindowHider
             var item = lv.SelectedItems[0];
             string exe = item.SubItems[0].Text.ToLower();
             uint pid = uint.Parse(item.SubItems[1].Text);
-            IntPtr selfHandle = Handle;
 
             // 关键（issue #4）：在启动还原线程之前就先处理自动名单并递增代际，
             // 不要等还原做完。否则这期间的 AutoProtectTick 会看到 exe 还在名单、
             // 窗口已移出 hiddenHwnds，把正在还原的窗口重新隐身，状态却显示「已还原」。
             // 递增代际让在途的后台隐身任务立即停手。
             bool stillProtected;
+            List<KeyValuePair<IntPtr, WinId>> targets;
             lock (stateLock)
             {
                 restoreGeneration++;
+                // issue #8：还原范围只取 hiddenHwnds 中属于该 PID 的窗口快照，
+                // 绝不按 PID 全量枚举注入 WDA_NONE——同进程里程序自设防捕获的
+                // 窗口（本工具从未隐身过）会被误解除。快照与代际递增同一把锁：
+                // 在途注入已预登记（issue #7）的窗口必然在快照内，之后才想
+                // 登记的会被代际校验挡下、根本不会注入。
+                targets = new List<KeyValuePair<IntPtr, WinId>>();
+                foreach (var kv in hiddenHwnds)
+                    if (kv.Value.Pid == pid) targets.Add(kv);
                 // 同名其他进程仍有隐身窗口时，保留该 exe 的自动保护；
                 // 否则立刻移除，避免还原过程中/之后被重新隐身。
                 stillProtected = false;
@@ -1049,8 +1133,31 @@ namespace WindowHider
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int ok = 0, fail = 0; string err = "";
-                foreach (var w in TopWindowsOf(pid, selfHandle))
+                foreach (var kv in targets)
                 {
+                    IntPtr w = kv.Key;
+                    // issue #8/#5：身份不符（句柄被复用/窗口已销毁）绝不注入
+                    // WDA_NONE，只丢弃死记录，与 RestoreAllCore 同口径。
+                    if (!StillSameWindow(w, kv.Value))
+                    {
+                        lock (stateLock)
+                        {
+                            WinId cur;
+                            if (hiddenHwnds.TryGetValue(w, out cur)
+                                && cur.Pid == kv.Value.Pid && cur.StartTicks == kv.Value.StartTicks)
+                            { hiddenHwnds.Remove(w); restoreFailed.Remove(w); }
+                        }
+                        continue;
+                    }
+                    // 快照后该窗口已被别的路径处理掉（还原成功/预登记撤销）→
+                    // 跳过，不对已不在集合里的窗口注入 WDA_NONE。
+                    lock (stateLock)
+                    {
+                        WinId cur;
+                        if (!hiddenHwnds.TryGetValue(w, out cur)
+                            || cur.Pid != kv.Value.Pid || cur.StartTicks != kv.Value.StartTicks)
+                            continue;
+                    }
                     bool done;
                     lock (injectLock)
                     {
@@ -1061,13 +1168,25 @@ namespace WindowHider
                     // 标「还原失败」，用户可重试，且不会从界面消失。
                     if (done)
                     {
-                        lock (stateLock) { hiddenHwnds.Remove(w); restoreFailed.Remove(w); }
+                        lock (stateLock)
+                        {
+                            WinId cur;
+                            if (hiddenHwnds.TryGetValue(w, out cur)
+                                && cur.Pid == kv.Value.Pid && cur.StartTicks == kv.Value.StartTicks)
+                            { hiddenHwnds.Remove(w); restoreFailed.Remove(w); }
+                        }
                         ok++;
                     }
                     else
                     {
                         // 只对我们确实隐身过的窗口记失败（可重试），避免给无关窗口留标记
-                        lock (stateLock) { if (hiddenHwnds.ContainsKey(w)) { restoreFailed[w] = err; fail++; } }
+                        lock (stateLock)
+                        {
+                            WinId cur;
+                            if (hiddenHwnds.TryGetValue(w, out cur)
+                                && cur.Pid == kv.Value.Pid && cur.StartTicks == kv.Value.StartTicks)
+                            { restoreFailed[w] = err; fail++; }
+                        }
                     }
                 }
                 // issue #1：有窗口还原失败时，把 exe 放回自动名单，保留其补隐身/还原入口
